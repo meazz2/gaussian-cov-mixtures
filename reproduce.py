@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("output"))
-    parser.add_argument("--study", choices=("all", "width"), default="all")
+    parser.add_argument("--study", choices=("all", "width", "sleepstudy"), default="all")
     args = parser.parse_args()
     output = args.output.resolve()
     results = output / "results"
@@ -23,6 +23,10 @@ def main():
         parts = (sys.executable, "-u", str(ROOT / script), *map(str, arguments))
         print(f"Running {script}", flush=True)
         subprocess.run(parts, cwd=cwd, env=env, check=True)
+
+    if args.study == "sleepstudy":
+        run("experiments/sleepstudy.py", "--output", results)
+        return
 
     run("experiments/network_width.py", "--output", results)
     run("reporting/network_width.py")

@@ -22,6 +22,19 @@ and quadrature checks, run the command below.
 
     python reproduce.py --study width --output output
 
+To reproduce only the reaction-time study, run
+
+    python reproduce.py --study sleepstudy --output output
+
+The file `output/results/sleepstudy_regions.tex` contains the probability table.
+The first two rows of `output/results/sleepstudy_summary.csv` use the fitted
+residual standard deviation. The last two are sensitivity checks. Fields named
+`content_*` contain probabilities under the hierarchical posterior computed by
+quadrature. The corresponding `sobol_*` and `mcse_*` fields give estimates from
+eight scrambled Sobol sequences and their standard errors. The method
+`moment` uses the marginal posterior mean for both the Gaussian radius and
+the posterior probability. The `slope` fields refer to the trend.
+
 The full run includes high-resolution quadrature and can take substantially
 longer than the width grid. The runner uses a single OpenBLAS thread and a
 noninteractive plotting backend. Each simulation sets its own seed. Timing

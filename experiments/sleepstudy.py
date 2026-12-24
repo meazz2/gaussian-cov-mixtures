@@ -8,11 +8,12 @@ from pathlib import Path
 import numpy as np
 from numpy.polynomial.legendre import leggauss
 from scipy.optimize import brentq
-from scipy.special import ndtri
-from scipy.stats import chi2, norm, qmc
+from scipy.special import gammainc, ndtri
+from scipy.stats import chi2, ncx2, norm, qmc
 
 HERE = Path(__file__).resolve().parent
 LEVEL = 0.9
+REGIONS = ("fitted", "kass_steffey", "moment", "corrected")
 
 
 @dataclass
@@ -140,22 +141,104 @@ def region_contents(blocks, rank, power=16, repetitions=8):
     summaries = []
     for seed in range(repetitions):
         uniforms = qmc.Sobol(d=6, scramble=True, seed=92318+seed).random_base2(power)
-        radii = {}
-        for method in ("full", "fitted", "kass_steffey"):
-            terms = [h*(x*x+r) for j, (h, _, _, _, models) in enumerate(blocks)
-                     for x, r in [models[method].sample(uniforms[:, 3*j:3*(j+1)], rank-1)]]
-            radii[method] = np.stack([terms[0], terms[1], terms[0]+terms[1]])
+        # The parallel coordinate is measured from the fitted mean in units
+        # of sqrt(h). Only the moment-matched ball uses the marginal mean.
+        # Evaluate the Gaussian quantile and hierarchical content about the
+        # same center, using common random numbers for all comparisons.
+        def losses(draw_from, center):
+            terms = []
+            for j, (h, _, _, _, models) in enumerate(blocks):
+                x, r = samples[j][draw_from]
+                offset = models[center].mean.item()
+                terms.append(h*((x - offset)**2 + r))
+            return np.stack([terms[0], terms[1], terms[0]+terms[1]])
+
+        distributions = ("full", "fitted", "kass_steffey", "moment")
+        samples = [{m: models[m].sample(uniforms[:, 3*j:3*(j+1)], rank-1)
+                    for m in distributions}
+                   for j, (_, _, _, _, models) in enumerate(blocks)]
+        # Each comparison uses the squared Euclidean distance.
+        full = losses("full", "fitted")
+        full_mm = losses("full", "moment")
+        qs = {m: np.quantile(losses(m, m), LEVEL, axis=1)
+              for m in distributions if m != "full"}
         corrections = []
         for group in ((0,), (1,), (0, 1)):
             v = sum(2*rank*blocks[j][0]**2 for j in group)
             e = sum((rank*blocks[j][1])**2/blocks[j][2] for j in group)
             corrections.append(ndtri(LEVEL)*(np.sqrt(v+e)-np.sqrt(v)))
-        qs = {m: np.quantile(r, LEVEL, axis=1) for m, r in radii.items() if m != "full"}
         qs["corrected"] = qs["fitted"]+corrections
-        summaries.append([(radii["full"] <= qs[m][:, None]).mean(axis=1)
-                          for m in ("fitted", "kass_steffey", "corrected")])
+        summaries.append([((full_mm if m == "moment" else full) <= qs[m][:, None]).mean(axis=1)
+                          for m in REGIONS])
     values = np.array(summaries)
     return values.mean(axis=0), values.std(axis=0, ddof=1)/np.sqrt(repetitions)
+
+
+def gaussian_threshold(eigenvalues):
+    """Quantile of a weighted sum of independent chi-square(1) variables.
+
+    Expand the Laplace transform as a mixture of gamma laws with common
+    scale twice the smallest eigenvalue. Stop when the omitted mass is
+    below 1e-13. All eigenvalues in this study are strictly positive.
+    """
+    lam = np.asarray(eigenvalues)
+    b = lam.min()
+    ratios = 1 - b/lam
+    weights = [np.sqrt(b/lam).prod()]
+    coefficients = []
+    for k in range(1, 1001):
+        coefficients.append(np.sum(ratios**k)/2)
+        weights.append(np.dot(weights, coefficients[::-1])/k)
+        if abs(1 - sum(weights)) < 1e-13:
+            break
+    else:
+        raise ArithmeticError("Gaussian quantile series did not converge")
+    shapes = lam.size/2 + np.arange(len(weights))
+    return brentq(lambda x: np.dot(weights, gammainc(shapes, x/(2*b))) - LEVEL,
+                  0, lam.max()*chi2.ppf(0.9999, lam.size))
+
+
+def integrated_contents(blocks, rank, order):
+    """Hierarchical probabilities of the four methods' Euclidean regions."""
+    grid, weights = gauss_grid(order)
+    result = []
+    for method in REGIONS:
+        base = "fitted" if method == "corrected" else method
+        eigenvalues, mixtures = [], []
+        for h, _, _, _, models in blocks:
+            gaussian, full = models[base], models["full"]
+            # Undo the fitted standardization, retaining the appropriate
+            # center for both the Gaussian and the hierarchical distribution.
+            eigenvalues.append(h*np.r_[gaussian.parallel_variance.item(),
+                                       np.repeat(gaussian.orthogonal_variance.item(), rank-1)])
+            active = full.weights > 1e-15
+            assert full.weights[~active].sum() < 1e-12
+            shift = full.mean[active] - gaussian.mean.item()
+            scale = full.parallel_variance[active]
+            mixtures.append((full.weights[active], h*scale, shift**2/scale))
+
+        def mixture(j, x, density=False):
+            mass, scale, ncp = mixtures[j]
+            z = np.asarray(x)[..., None] / scale
+            values = (np.exp(ncx2.logpdf(z, rank, ncp))/scale if density
+                      else ncx2.cdf(z, rank, ncp))
+            return values @ mass
+
+        row = []
+        for group in ((0,), (1,), (0, 1)):
+            q = gaussian_threshold(np.concatenate([eigenvalues[j] for j in group]))
+            if method == "corrected":
+                v = sum(2*rank*blocks[j][0]**2 for j in group)
+                e = sum((rank*blocks[j][1])**2/blocks[j][2] for j in group)
+                q += ndtri(LEVEL)*(np.sqrt(v+e)-np.sqrt(v))
+            if len(group) == 1:
+                row.append(mixture(group[0], q))
+            else:
+                # Conditional on Y the two block losses are independent.
+                u = q*(1+grid)/2
+                row.append(q/2 * (weights @ (mixture(0, u, True)*mixture(1, q-u))))
+        result.append(row)
+    return np.array(result)
 
 
 def analyze(variance, raw_energy, prior_energy, rank, width):
@@ -167,7 +250,12 @@ def analyze(variance, raw_energy, prior_energy, rank, width):
                    for energy, reference in zip(raw_energy, prior_energy)]
     scale_coarse, _ = tv_distances(fewer_nodes, rank, 448)
     refine = max(max(abs(tv[k]-coarse[k]), abs(tv[k]-scale_coarse[k])) for k in tv)
-    means, mcse = region_contents(blocks, rank)
+    sobol, mcse = region_contents(blocks, rank)
+    means = integrated_contents(blocks, rank, 192)
+    check = integrated_contents(fewer_nodes, rank, 128)
+    refinement = np.max(abs(means-check))
+    discrepancy = np.max(abs(means-sobol))
+    assert refinement < 2e-6 and discrepancy < 3e-4
     hs = np.array([b[0] for b in blocks])
     info = np.array([b[2] for b in blocks])
     e = (rank*np.array([b[1] for b in blocks]))**2 / info
@@ -177,12 +265,30 @@ def analyze(variance, raw_energy, prior_energy, rank, width):
                scale_slope=blocks[1][3], residual_spectrum=rank*np.sum((1+prior_energy/variance)**-2),
                fitted_residual_spectrum=rank*np.sum((1-hs)**2),
                eta_level=e[0]/v[0], eta_slope=e[1]/v[1], eta_joint=e.sum()/v.sum(),
-               **tv, tv_mass_error=mass_error, tv_refinement=refine)
-    for i, method in enumerate(("fitted", "kass_steffey", "corrected")):
+               **tv, tv_mass_error=mass_error, tv_refinement=refine,
+               region_refinement=refinement, region_sobol_difference=discrepancy)
+    for i, method in enumerate(REGIONS):
         for j, metric in enumerate(("level", "slope", "joint")):
             row[f"content_{method}_{metric}"] = means[i, j]
+            row[f"sobol_{method}_{metric}"] = sobol[i, j]
             row[f"mcse_{method}_{metric}"] = mcse[i, j]
     return row
+
+
+def write_region_table(rows, output):
+    """Reproduce the six rows of the reaction-time probability table."""
+    lines = [r"\begin{tabular}{@{}llrrrr@{}}", r"\toprule",
+             r"Prior & Region & Plug-in & Kass--Steffey & Moment match & Adjusted \\",
+             r"\midrule"]
+    for i, (label, row) in enumerate(zip(("Fixed lognormal", r"\(\chi^2_{34}/34\)"), rows[:2])):
+        if i:
+            lines.append(r"\midrule")
+        for name, metric in (("Level", "level"), ("Trend", "slope"), ("Joint", "joint")):
+            values = [f"{row[f'content_{method}_{metric}']:.4f}" for method in REGIONS]
+            lines.append(" & ".join([label, name, *values]) + r" \\")
+            label = ""
+    lines.extend([r"\bottomrule", r"\end{tabular}"])
+    (output/"sleepstudy_regions.tex").write_text("\n".join(lines)+"\n", encoding="utf-8")
 
 
 def reproduce(output):
@@ -198,6 +304,7 @@ def reproduce(output):
     lower, upper = rss/chi2.ppf([.975, .025], dof)
     rows = [analyze(plug_in, energy, prior, rank, width) for width in (None, 2*rank)]
     rows.extend(analyze(v, energy, prior, rank, None) for v in (lower, upper))
+    write_region_table(rows, output)
     for row in rows:
         print(row, flush=True)
     with (output/"sleepstudy_summary.csv").open("w", newline="") as file:
